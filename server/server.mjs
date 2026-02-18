@@ -25,9 +25,12 @@ const TTL_MS = Number(process.env.SESSION_TTL_HOURS ?? 24) * 3600_000;
 if (!MASTER_SECRET) { console.error("❌  MASTER_SECRET not set in .env"); process.exit(1); }
 
 // ── Wallet derivation (HKDF-SHA256 → ed25519 via nacl) ───────────────────────
-// We import nacl dynamically so the file stays dependency-light at the top
-import nacl from "tweetnacl";
-import bs58 from "bs58";
+// Robust import pattern for dual ESM/CJS packages
+import nacl_ from "tweetnacl";
+const nacl = nacl_.default || nacl_;
+
+import bs58_ from "bs58";
+const bs58 = bs58_.default || bs58_;
 
 function deriveSeed(salt) {
     const prk = createHmac("sha256", salt).update(MASTER_SECRET).digest();
@@ -38,7 +41,6 @@ function deriveSeed(salt) {
 }
 
 // ── In-memory session store ───────────────────────────────────────────────────
-// sessions: token → { publicKey, secretKey, salt, token, createdAt, lastSeenAt }
 const sessions = new Map();
 const byPubkey = new Map();
 
@@ -48,11 +50,11 @@ function login(salt) {
 
     const seed = deriveSeed(salt);
     const kp = nacl.sign.keyPair.fromSeed(seed);
-    const pubkey = bs58.default.encode(kp.publicKey);
+    // Encode public key (using correct bs58 access)
+    const pubkey = bs58.encode(kp.publicKey);
     const token = randomBytes(32).toString("hex");
     const now = Date.now();
 
-    // Evict old session for same pubkey
     const prev = byPubkey.get(pubkey);
     if (prev) sessions.delete(prev.token);
 
@@ -112,12 +114,9 @@ async function readBody(req) {
 
 const server = createServer(async (req, res) => {
     const { method, url } = req;
-
-    // CORS preflight
     if (method === "OPTIONS") return send(res, 204, {});
 
     try {
-        // ── POST /login ──────────────────────────────────────────────────────────
         if (method === "POST" && url === "/login") {
             const body = await readBody(req);
             const result = login(body.salt);
@@ -125,16 +124,15 @@ const server = createServer(async (req, res) => {
             return send(res, 200, result);
         }
 
-        // ── GET /me ──────────────────────────────────────────────────────────────
         if (method === "GET" && url === "/me") {
             const token = bearerToken(req);
             if (!token) return send(res, 401, { error: "Missing Bearer token" });
             const rec = resolve(token);
             if (!rec) return send(res, 401, { error: "Invalid or expired session" });
+            // Return public key AND session info
             return send(res, 200, { publicKey: rec.publicKey, network: NETWORK, createdAt: rec.createdAt, lastSeenAt: rec.lastSeenAt });
         }
 
-        // ── DELETE /logout ────────────────────────────────────────────────────────
         if (method === "DELETE" && url === "/logout") {
             const token = bearerToken(req);
             if (!token) return send(res, 401, { error: "Missing Bearer token" });
@@ -144,7 +142,6 @@ const server = createServer(async (req, res) => {
             return send(res, 200, { ok: true });
         }
 
-        // ── GET /health ───────────────────────────────────────────────────────────
         if (method === "GET" && url === "/health") {
             return send(res, 200, { status: "ok", network: NETWORK, activeSessions: sessions.size, uptime: process.uptime() });
         }
@@ -162,8 +159,4 @@ server.listen(PORT, "0.0.0.0", () => {
     console.log(`\n🚀  Game Protocol Auth Server`);
     console.log(`   http://0.0.0.0:${PORT}`);
     console.log(`   Network: ${NETWORK}  |  Session TTL: ${TTL_MS / 3600_000}h`);
-    console.log(`\n   POST   /login   — derive wallet from client salt`);
-    console.log(`   GET    /me      — session info`);
-    console.log(`   DELETE /logout  — invalidate session`);
-    console.log(`   GET    /health  — liveness probe\n`);
 });
