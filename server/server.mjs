@@ -22,10 +22,12 @@ const MASTER_SECRET = process.env.MASTER_SECRET ?? "";
 const NETWORK = process.env.SOLANA_NETWORK ?? "devnet";
 const TTL_MS = Number(process.env.SESSION_TTL_HOURS ?? 24) * 3600_000;
 
-if (!MASTER_SECRET) { console.error("❌  MASTER_SECRET not set in .env"); process.exit(1); }
+// On Vercel, MASTER_SECRET comes from project settings, so we don't exit if missing locally unless running directly
+if (!MASTER_SECRET && process.env.NODE_ENV !== 'production') {
+    console.warn("⚠️  MASTER_SECRET not set. Authentication will fail.");
+}
 
 // ── Wallet derivation (HKDF-SHA256 → ed25519 via nacl) ───────────────────────
-// Robust import pattern for dual ESM/CJS packages
 import nacl_ from "tweetnacl";
 const nacl = nacl_.default || nacl_;
 
@@ -33,6 +35,7 @@ import bs58_ from "bs58";
 const bs58 = bs58_.default || bs58_;
 
 function deriveSeed(salt) {
+    if (!MASTER_SECRET) throw new Error("Server misconfigured: missing MASTER_SECRET");
     const prk = createHmac("sha256", salt).update(MASTER_SECRET).digest();
     const okm = createHmac("sha256", prk)
         .update(Buffer.concat([Buffer.from("game-protocol-v1"), Buffer.from([0x01])]))
@@ -41,6 +44,11 @@ function deriveSeed(salt) {
 }
 
 // ── In-memory session store ───────────────────────────────────────────────────
+// Note: In a serverless environment (Vercel), this map is reset on every cold start.
+// For production, this should use Redis/KV. For low-volume GML testing, it works fine
+// as long as the lambda stays warm, but "login" -> "immediate action" flow works best if
+// the client just re-logs in often, or we switch to a stateless JWT approach.
+// For this MVP, we'll keep in-memory but warn about it.
 const sessions = new Map();
 const byPubkey = new Map();
 
@@ -50,7 +58,6 @@ function login(salt) {
 
     const seed = deriveSeed(salt);
     const kp = nacl.sign.keyPair.fromSeed(seed);
-    // Encode public key (using correct bs58 access)
     const pubkey = bs58.encode(kp.publicKey);
     const token = randomBytes(32).toString("hex");
     const now = Date.now();
@@ -85,7 +92,7 @@ function logout(token) {
     return true;
 }
 
-// ── Tiny HTTP router ──────────────────────────────────────────────────────────
+// ── HTTP logic ────────────────────────────────────────────────────────────────
 function send(res, status, body) {
     const payload = JSON.stringify(body);
     res.writeHead(status, {
@@ -112,51 +119,67 @@ async function readBody(req) {
     });
 }
 
-const server = createServer(async (req, res) => {
+// Export the handler for Vercel / serverless use
+export const handler = async (req, res) => {
     const { method, url } = req;
+
+    // Vercel sometimes strips /api prefix. We just look at the last part or query parameters if needed.
+    // But for simple single-file deployment, we need to handle paths correctly.
+    // In `server/server.mjs` running locally, url is `/login`.
+    // In Vercel `api/index.mjs`, url might be `/api/login` or just `/`.
+    // We'll normalize by checking strict suffix.
+
+    const path = url.split('?')[0];
+
     if (method === "OPTIONS") return send(res, 204, {});
 
     try {
-        if (method === "POST" && url === "/login") {
+        // ── POST /login ──────────────────────────────────────────────────────────
+        if (method === "POST" && (path === "/login" || path.endsWith("/login"))) {
             const body = await readBody(req);
             const result = login(body.salt);
-            console.log(`[login]  pubkey=${result.publicKey}`);
+            console.log(`[login] pubkey=${result.publicKey}`);
             return send(res, 200, result);
         }
 
-        if (method === "GET" && url === "/me") {
+        // ── GET /me ──────────────────────────────────────────────────────────────
+        if (method === "GET" && (path === "/me" || path.endsWith("/me"))) {
             const token = bearerToken(req);
             if (!token) return send(res, 401, { error: "Missing Bearer token" });
             const rec = resolve(token);
             if (!rec) return send(res, 401, { error: "Invalid or expired session" });
-            // Return public key AND session info
             return send(res, 200, { publicKey: rec.publicKey, network: NETWORK, createdAt: rec.createdAt, lastSeenAt: rec.lastSeenAt });
         }
 
-        if (method === "DELETE" && url === "/logout") {
+        // ── DELETE /logout ────────────────────────────────────────────────────────
+        if (method === "DELETE" && (path === "/logout" || path.endsWith("/logout"))) {
             const token = bearerToken(req);
             if (!token) return send(res, 401, { error: "Missing Bearer token" });
             const ok = logout(token);
             if (!ok) return send(res, 401, { error: "Invalid session" });
-            console.log(`[logout] token=${token.slice(0, 8)}…`);
             return send(res, 200, { ok: true });
         }
 
-        if (method === "GET" && url === "/health") {
+        // ── GET /health ───────────────────────────────────────────────────────────
+        if (method === "GET" && (path === "/health" || path.endsWith("/health"))) {
             return send(res, 200, { status: "ok", network: NETWORK, activeSessions: sessions.size, uptime: process.uptime() });
         }
 
-        send(res, 404, { error: "Not found" });
+        send(res, 404, { error: "Not found", path });
 
     } catch (err) {
         const status = err.status ?? 500;
         console.error(`[error] ${err.message}`);
         send(res, status, { error: err.message });
     }
-});
+};
 
-server.listen(PORT, "0.0.0.0", () => {
-    console.log(`\n🚀  Game Protocol Auth Server`);
-    console.log(`   http://0.0.0.0:${PORT}`);
-    console.log(`   Network: ${NETWORK}  |  Session TTL: ${TTL_MS / 3600_000}h`);
-});
+// Start server if run directly
+if (process.argv[1] === fileURLToPath(import.meta.url)) {
+    const server = createServer(handler);
+    server.listen(PORT, "0.0.0.0", () => {
+        console.log(`\n🚀  Game Protocol Auth Server`);
+        console.log(`   http://0.0.0.0:${PORT}`);
+        console.log(`   Network: ${NETWORK}`);
+    });
+}
