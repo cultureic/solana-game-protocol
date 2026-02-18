@@ -1,0 +1,11 @@
+
+# Vercel Ignore File
+.anchor
+target
+node_modules
+test-ledger
+.yarn
+dist
+.env
+server/.env
+*.log
